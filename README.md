@@ -2,7 +2,8 @@
 
 Projeto de portfólio do Victor: quadro Kanban de post-it em cortiça, pra organizar
 tarefa sem virar refém de ferramenta gigante. Vue 3 + TypeScript, tarefas
-**fictícias** de exemplo, tudo salvo só no navegador (localStorage).
+**fictícias** de exemplo, conta e quadro salvos no **banco** (Vercel Blob
+privado, sincroniza entre aparelhos).
 
 ## O que faz
 
@@ -42,7 +43,7 @@ Abre o endereço que o Vite mostrar (geralmente http://localhost:5173).
 ## Testes e build
 
 ```powershell
-npm.cmd test        # 37 testes (30 do quadro + 7 de conta/login/isolamento)
+npm.cmd test        # 42 testes (33 do quadro + 5 do cliente da API/migração + 4 do servidor/isolamento)
 npm.cmd run build   # typecheck (vue-tsc) + build de produção
 ```
 
@@ -57,19 +58,35 @@ src/App.vue           tela (Composition API, <script setup>)
 src/style.css         identidade cortiça/post-it
 src/lib/kanban.ts     regras + tarefas fictícias de exemplo
 src/lib/kanban.test.ts
-src/lib/auth.ts       conta/login local (PBKDF2 + salt, sessão, isolamento)
+src/lib/auth.ts       cliente da API da conta + migração dos dados antigos
+api/conta.js          servidor: conta/sessão/quadro no Vercel Blob privado
 src/lib/auth.test.ts
 ```
 
+## Conta, login e banco (Vercel Blob privado)
+
+- **Criar conta / entrar** com nome, e-mail e senha (mínimo 8 caracteres). A conta
+  e o quadro moram num **Vercel Blob privado** conectado ao projeto (mesmo padrão
+  do mini-SIEM/encurtador/uptime): sincroniza entre celular e PC, e limpar o
+  navegador não apaga nada. Token do Blob é injetado pela Vercel — nenhuma
+  credencial no código.
+- Senha nunca em texto puro: **scrypt + salt por conta no servidor**
+  (`api/conta.js`); sessão de 7 dias em **cookie HttpOnly** (no banco fica
+  só o hash do token). "Sair" invalida a sessão na hora.
+- **Cada conta só vê os próprios dados**: o servidor tira o dono da sessão, nunca
+  do corpo da requisição. Conta nova começa com os exemplos fictícios.
+- **Migração sem perda**: quem já tinha conta/dados neste navegador (era
+  localStorage) entra com o **mesmo e-mail** — se o servidor ainda não tem dados
+  pra conta, os dados locais sobem pro banco e as chaves antigas são limpas
+  (ver `src/lib/auth.ts`). localStorage não guarda mais conta, sessão nem dado.
+- Limitações honestas: Blob não é banco relacional (duas gravações simultâneas
+  da mesma conta = última escrita vence; escala de verdade pede Postgres), sem
+  recuperação de senha por e-mail, e rodando local sem o token do Blob a API usa
+  memória temporária só pra desenvolver (na Vercel sem store conectado, responde
+  500 em vez de fingir que salvou). Conferir de fora: `GET /api/conta?acao=saude`.
+
 ## Limitações honestas
 
-- Conta + login **locais** (sem backend): senha só com hash PBKDF2-HMAC-SHA256
-  (120 mil iterações) + salt por conta, sessão de 7 dias com token guardado em
-  hash. Cada conta tem o **próprio quadro isolado** no localStorage
-  (`kanban-cortica:u:<id>:tarefas`); o quadro antigo (pré-login) migra só pra
-  primeira conta criada. Sem compartilhar quadro entre contas.
-- Limitação honesta: é navegador só — quem tem acesso físico ao aparelho/devtools
-  vê o localStorage. Protege o uso normal (contas separadas), não é cofre.
 - Arrastar usa o drag-and-drop nativo do HTML5 — no toque (celular) o arrasto é
   limitado; por isso as setinhas ← → existem.
 - Colunas fixas no código; não tem subtarefa, anexo nem comentário.

@@ -15,6 +15,7 @@ import {
   parseTags,
   progressoPercentual,
   removerTarefa,
+  sanitizarTarefas,
   tarefasAtrasadas,
   tarefasDaColuna,
   tempoMedioConclusaoDias,
@@ -25,13 +26,13 @@ import {
   type Tarefa,
 } from "./lib/kanban";
 import {
-  AuthError, currentUser, dataKey, login, logout, migrateLegacy, register,
-  type PublicUser,
+  AuthError, currentUser, loadData, login, logout, readLegacyLocalData,
+  register, saveData, type PublicUser,
 } from "./lib/auth";
 
-const CHAVE_LEGADA = "kanban-cortica-v1"; // quadro pré-login (migra pra 1ª conta)
+const CHAVE_LEGADA = "kanban-cortica-v1"; // quadro da era localStorage (migra no 1º login)
 
-// --- Conta + login (local, isolado por usuário) ---
+// --- Conta + login no servidor (banco, sincroniza entre aparelhos) ---
 const usuario = ref<PublicUser | null>(null);
 const carregandoAuth = ref(true);
 const modoAuth = ref<"entrar" | "criar">("entrar");
@@ -47,26 +48,36 @@ function hojeISO(): string {
 }
 const hoje = hojeISO();
 
-function carregar(userId: string): Tarefa[] {
-  try {
-    const salvo = localStorage.getItem(dataKey(userId, "tarefas"));
-    if (salvo) {
-      const lista = JSON.parse(salvo) as Tarefa[];
-      if (Array.isArray(lista)) return lista;
-    }
-  } catch {
-    /* dado corrompido: fica o exemplo fictício */
-  }
-  return gerarExemplos(hoje);
-}
-
 const tarefas = ref<Tarefa[]>([]);
+let ultimoSalvo: string | null = null;
+let pronto = false;
 
-function abrirQuadro(user: PublicUser) {
-  migrateLegacy(localStorage, CHAVE_LEGADA, user.id, "tarefas");
+async function abrirQuadro(user: PublicUser) {
+  const dados = await loadData<Tarefa[]>();
+  if (dados) {
+    const lista = sanitizarTarefas(dados);
+    if (!lista) throw new Error("Os dados da tua conta vieram estranhos do servidor. Recarrega aí.");
+    ultimoSalvo = JSON.stringify(lista);
+    tarefas.value = lista;
+  } else {
+    const antigos = readLegacyLocalData(user.email, CHAVE_LEGADA);
+    const listaAntiga = antigos ? sanitizarTarefas(antigos.dados) : null;
+    if (antigos && listaAntiga) {
+      await saveData(listaAntiga);
+      antigos.limpar();
+      ultimoSalvo = JSON.stringify(listaAntiga);
+      tarefas.value = listaAntiga;
+      aviso.value = "☁️ Teu quadro que tava só neste navegador subiu pra tua conta — agora sincroniza entre aparelhos. 📌";
+      usuario.value = user;
+      pronto = true;
+      return;
+    }
+    ultimoSalvo = null; // exemplos serão salvos na conta pelo watch
+    tarefas.value = gerarExemplos(hoje);
+  }
   usuario.value = user;
-  tarefas.value = carregar(user.id);
-  aviso.value = `Quadro de ${user.name} aberto. Só você vê esses post-its, mano. 📌`;
+  pronto = true;
+  if (!aviso.value) aviso.value = `Quadro de ${user.name} aberto. Só você vê esses post-its, mano. 📌`;
 }
 
 async function enviarAuth() {
@@ -74,10 +85,10 @@ async function enviarAuth() {
   enviandoAuth.value = true;
   try {
     const user = modoAuth.value === "criar"
-      ? await register(localStorage, authForm.value.nome, authForm.value.email, authForm.value.senha)
-      : await login(localStorage, authForm.value.email, authForm.value.senha);
+      ? await register(authForm.value.nome, authForm.value.email, authForm.value.senha)
+      : await login(authForm.value.email, authForm.value.senha);
     authForm.value.senha = "";
-    abrirQuadro(user);
+    await abrirQuadro(user);
   } catch (e) {
     authErro.value = e instanceof AuthError ? e.message : "Deu ruim aqui, tenta de novo.";
   } finally {
@@ -86,7 +97,9 @@ async function enviarAuth() {
 }
 
 async function sair() {
-  await logout(localStorage);
+  await logout();
+  pronto = false;
+  ultimoSalvo = null;
   usuario.value = null;
   tarefas.value = [];
   busca.value = ""; tagFiltro.value = ""; prioridadeFiltro.value = "todas";
@@ -95,8 +108,8 @@ async function sair() {
 
 onMounted(async () => {
   try {
-    const user = await currentUser(localStorage);
-    if (user) abrirQuadro(user);
+    const user = await currentUser();
+    if (user) await abrirQuadro(user);
   } finally {
     carregandoAuth.value = false;
   }
@@ -118,15 +131,21 @@ const form = ref({
   tags: "",
 });
 
+let timerSalvar: ReturnType<typeof setTimeout> | null = null;
 watch(
   tarefas,
   (valor) => {
-    if (!usuario.value) return; // sem login, nada é salvo
-    try {
-      localStorage.setItem(dataKey(usuario.value.id, "tarefas"), JSON.stringify(valor));
-    } catch {
-      /* sem espaço/permissão: segue sem salvar */
-    }
+    if (!usuario.value || !pronto) return; // sem login/carregando, nada é salvo
+    const payload = JSON.stringify(valor);
+    if (payload === ultimoSalvo) return;
+    if (timerSalvar) clearTimeout(timerSalvar);
+    timerSalvar = setTimeout(() => {
+      saveData(JSON.parse(payload) as Tarefa[])
+        .then(() => { ultimoSalvo = payload; })
+        .catch(() => {
+          aviso.value = "⚠️ Não consegui salvar no servidor agora — confere a internet. A alteração tá na tela e tento de novo na próxima mexida.";
+        });
+    }, 600);
   },
   { deep: true },
 );
@@ -236,7 +255,7 @@ function soltarSobreTarefa(alvo: Tarefa) {
     <section v-if="carregandoAuth" class="auth-cartao" aria-label="Carregando">
       <span class="alfinete" aria-hidden="true">📌</span>
       <h2>Despregando o quadro…</h2>
-      <p>Conferindo se já tem sessão aberta neste navegador.</p>
+      <p>Conferindo se já tem sessão aberta na tua conta.</p>
     </section>
 
     <section v-else-if="!usuario" class="auth-cartao" aria-label="Entrar ou criar conta">
@@ -244,8 +263,10 @@ function soltarSobreTarefa(alvo: Tarefa) {
       <p class="selo">{{ modoAuth === "criar" ? "POST-IT NOVO NO QUADRO" : "QUEM TÁ AÍ?" }}</p>
       <h2>{{ modoAuth === "criar" ? "Criar conta" : "Entrar no teu quadro" }}</h2>
       <p>
-        Cada conta tem o <strong>próprio quadro isolado</strong> neste navegador — ninguém vê
-        os post-its do outro. Senha guardada só com hash + salt (PBKDF2), nunca em texto puro.
+        Cada conta tem o <strong>próprio quadro isolado no banco</strong> — ninguém vê os
+        post-its do outro, e tudo sincroniza entre celular e PC. Senha só com hash + salt
+        no servidor. Já tinha conta neste navegador? Entra com o mesmo e-mail que teu
+        quadro sobe pra conta.
       </p>
       <form class="auth-form" @submit.prevent="enviarAuth">
         <label v-if="modoAuth === 'criar'">
@@ -277,7 +298,7 @@ function soltarSobreTarefa(alvo: Tarefa) {
     <template v-else>
     <p class="nota-exemplo">
       👤 Quadro de <strong>{{ usuario.name }}</strong> ({{ usuario.email }}) — isolado, só a tua
-      conta vê. Salvo neste navegador. Arrasta os post-its ou usa as setinhas ← →.
+      conta vê. Salvo no banco da tua conta, sincronizando entre aparelhos. Arrasta os post-its ou usa as setinhas ← →.
       <button type="button" class="botao-sair" @click="sair">Sair</button>
     </p>
 
@@ -451,8 +472,8 @@ function soltarSobreTarefa(alvo: Tarefa) {
     </section>
 
     <footer>
-      Projeto de portfólio do Victor · Vue 3 + TypeScript · conta local com senha em hash
-      (PBKDF2 + salt) e quadro isolado por usuário, tudo só no teu navegador.
+      Projeto de portfólio do Victor · Vue 3 + TypeScript · conta no servidor com senha em hash
+      (scrypt + salt) e quadro isolado por usuário no banco (Vercel Blob privado).
     </footer>
     </template>
   </main>

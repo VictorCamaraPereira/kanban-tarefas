@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "Gerenciador de tarefas Kanban em Vue 3 + TypeScript: arrastar e soltar, prioridade, prazo, tags e limite WIP. Tarefas fictícias, só no navegador.",
+  "description": "Gerenciador de tarefas Kanban em Vue 3 + TypeScript: arrastar e soltar, prioridade, prazo, tags e limite WIP. Tarefas fictícias de exemplo; conta e dados no banco (Vercel Blob privado).",
   "scripts": {
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
@@ -11,6 +11,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@vercel/blob": "^3.0.0",
     "vue": "^3.5.48"
   },
   "devDependencies": {

@@ -14,6 +14,7 @@ import {
   parseTags,
   progressoPercentual,
   removerTarefa,
+  sanitizarTarefas,
   tarefasAtrasadas,
   tarefasDaColuna,
   tempoMedioConclusaoDias,
@@ -212,5 +213,21 @@ describe("exemplos fictícios", () => {
       const ordens = tarefasDaColuna(ex, coluna).map((t) => t.ordem);
       expect(new Set(ordens).size).toBe(ordens.length);
     }
+  });
+});
+
+describe("regressões da revisão 10x", () => {
+  it("prazo que não existe no calendário é erro", () => {
+    const nova = { titulo: "X", descricao: "", colunaId: "a-fazer", prioridade: "alta" as const, prazo: "2026-02-31", tags: [] };
+    expect(validarNovaTarefa(nova).join(" ")).toContain("Prazo inválido");
+    expect(validarNovaTarefa({ ...nova, prazo: "2026-12-31" })).toEqual([]);
+  });
+  it("sanitizarTarefas filtra post-it corrompido (tags string quebrava a busca)", () => {
+    const ok = tar({});
+    expect(sanitizarTarefas([ok, { ...ok, tags: "freela" }, { ...ok, prazo: "lixo" }, null])).toHaveLength(1);
+    expect(sanitizarTarefas("lixo")).toBeNull();
+  });
+  it("tempo médio nunca fica negativo com dado torto", () => {
+    expect(tempoMedioConclusaoDias([tar({ colunaId: "feito", criadaEm: HOJE, concluidaEm: "2026-12-10" })])).toBe(0);
   });
 });

@@ -1,88 +1,97 @@
+// Cliente da conta no servidor: fala com /api/conta (cookie HttpOnly),
+// não guarda senha/quadro no navegador, e sabe ler o quadro antigo do
+// localStorage pra migração (limpando só depois de salvar no banco).
 import { describe, expect, it } from "vitest";
 import {
-  AuthError, currentUser, dataKey, login, logout, migrateLegacy, register,
-  type StorageLike,
+  AuthError, currentUser, loadData, login, readLegacyLocalData, register,
+  saveData, validateCredentials, type FetchFn, type StorageLike,
 } from "./auth";
 
-function memoryStorage(): StorageLike & { dump(): string } {
-  const map = new Map<string, string>();
+function armazenamentoFalso(): StorageLike & { mapa: Map<string, string> } {
+  const mapa = new Map<string, string>();
   return {
-    getItem: (k) => map.get(k) ?? null,
-    setItem: (k, v) => void map.set(k, v),
-    removeItem: (k) => void map.delete(k),
-    dump: () => [...map.values()].join("\n"),
+    mapa,
+    getItem: (chave) => mapa.get(chave) ?? null,
+    setItem: (chave, valor) => void mapa.set(chave, valor),
+    removeItem: (chave) => void mapa.delete(chave),
   };
 }
 
-describe("auth local (conta + login)", () => {
-  it("cria conta, entra automaticamente e nunca guarda a senha em texto puro", async () => {
-    const s = memoryStorage();
-    const user = await register(s, "Victor", "Victor@Exemplo.com", "senha-forte-123");
-    expect(user.email).toBe("victor@exemplo.com");
-    expect(s.dump()).not.toContain("senha-forte-123");
-    expect((await currentUser(s))?.id).toBe(user.id);
+function fetchFalso(respostas: Record<string, { status: number; corpo: unknown }>) {
+  const chamadas: { url: string; init?: RequestInit }[] = [];
+  const fetchFn: FetchFn = async (url, init) => {
+    chamadas.push({ url, init });
+    const acao = new URL(url, "http://local").searchParams.get("acao") ?? "";
+    const r = respostas[acao] ?? { status: 404, corpo: { erro: "sem rota" } };
+    return new Response(JSON.stringify(r.corpo), {
+      status: r.status, headers: { "Content-Type": "application/json" },
+    });
+  };
+  return { fetchFn, chamadas };
+}
+
+describe("auth no servidor (cliente da API)", () => {
+  it("cadastra e entra pela API, sem guardar senha no navegador", async () => {
+    const store = armazenamentoFalso();
+    store.setItem("kanban-cortica:session-token:v1", "token-antigo");
+    const { fetchFn, chamadas } = fetchFalso({
+      cadastrar: { status: 201, corpo: { usuario: { id: "u-1", nome: "Ana", email: "ana@exemplo.com" } } },
+      entrar: { status: 200, corpo: { usuario: { id: "u-1", nome: "Ana", email: "ana@exemplo.com" } } },
+    });
+    const user = await register("Ana", "Ana@Exemplo.com", "senha-forte-1", fetchFn, store);
+    expect(user).toMatchObject({ name: "Ana", email: "ana@exemplo.com" });
+    expect(chamadas[0].url).toContain("acao=cadastrar");
+    expect(chamadas[0].init?.credentials).toBe("same-origin");
+    expect(store.mapa.has("kanban-cortica:session-token:v1")).toBe(false);
+    expect([...store.mapa.values()].join("")).not.toContain("senha-forte-1");
+    await login("ana@exemplo.com", "senha-forte-1", fetchFn, store);
+    expect(chamadas[1].url).toContain("acao=entrar");
   });
 
-  it("rejeita e-mail duplicado, e-mail inválido e senha curta", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    await expect(register(s, "Outra", "ANA@exemplo.com", "outra-senha-123")).rejects.toThrow(AuthError);
-    await expect(register(s, "Bia", "sem-arroba", "senha-forte-123")).rejects.toThrow(/E-mail inválido/);
-    await expect(register(s, "Bia", "bia@exemplo.com", "curta")).rejects.toThrow(/8 caracteres/);
+  it("valida, erro do servidor vira mensagem, 401 em eu = sem sessão", async () => {
+    expect(() => validateCredentials("X", "torto", "curta")).toThrow(AuthError);
+    const { fetchFn } = fetchFalso({
+      entrar: { status: 401, corpo: { erro: "E-mail ou senha não conferem." } },
+      eu: { status: 401, corpo: { erro: "Sem sessão aberta." } },
+    });
+    await expect(login("ana@exemplo.com", "errada-123", fetchFn, armazenamentoFalso()))
+      .rejects.toThrow("não conferem");
+    expect(await currentUser(fetchFn)).toBeNull();
   });
 
-  it("login com senha errada ou e-mail inexistente falha com erro genérico", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    await logout(s);
-    await expect(login(s, "ana@exemplo.com", "senha-errada-123")).rejects.toThrow("E-mail ou senha incorretos.");
-    await expect(login(s, "ninguem@exemplo.com", "senha-forte-123")).rejects.toThrow("E-mail ou senha incorretos.");
-    const ok = await login(s, "ana@exemplo.com", "senha-forte-123");
-    expect((await currentUser(s))?.id).toBe(ok.id);
+  it("carrega e salva o quadro pela API", async () => {
+    const { fetchFn, chamadas } = fetchFalso({
+      dados: { status: 200, corpo: { dados: [{ id: "t1" }] } },
+      salvar: { status: 200, corpo: { ok: true } },
+    });
+    expect(await loadData(fetchFn)).toEqual([{ id: "t1" }]);
+    await saveData([{ id: "t2" }], fetchFn);
+    expect(chamadas[1].init?.method).toBe("PUT");
   });
 
-  it("sair encerra a sessão e sessão expirada não entra", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    await logout(s);
-    expect(await currentUser(s)).toBeNull();
-    await login(s, "ana@exemplo.com", "senha-forte-123");
-    const daquiA8Dias = new Date(Date.now() + 8 * 86_400_000);
-    expect(await currentUser(s, daquiA8Dias)).toBeNull();
+  it("migração: quadro da conta local com o mesmo e-mail, limpa só no limpar()", () => {
+    const store = armazenamentoFalso();
+    store.setItem("kanban-cortica:users:v1", JSON.stringify([
+      { id: "velha1", email: "ana@exemplo.com" },
+      { id: "velha2", email: "bia@exemplo.com" },
+    ]));
+    store.setItem("kanban-cortica:u:velha1:tarefas", JSON.stringify([{ titulo: "da Ana" }]));
+    store.setItem("kanban-cortica:u:velha2:tarefas", JSON.stringify([{ titulo: "da Bia" }]));
+    const antigos = readLegacyLocalData("ANA@exemplo.com", "kanban-cortica-v1", store);
+    expect(antigos?.dados).toEqual([{ titulo: "da Ana" }]);
+    expect(store.mapa.has("kanban-cortica:u:velha1:tarefas")).toBe(true);
+    antigos?.limpar();
+    expect(store.mapa.has("kanban-cortica:u:velha1:tarefas")).toBe(false);
+    expect(store.mapa.has("kanban-cortica:u:velha2:tarefas")).toBe(true);
+    expect(readLegacyLocalData("ninguem@exemplo.com", "kanban-cortica-v1", store)).toBeNull();
   });
 
-  it("salts diferentes: mesma senha em contas diferentes gera hash diferente", async () => {
-    const s = memoryStorage();
-    await register(s, "Ana", "ana@exemplo.com", "mesma-senha-123");
-    await register(s, "Bia", "bia@exemplo.com", "mesma-senha-123");
-    const hashes = [...s.dump().matchAll(/"hash":"([^"]+)"/g)].map((m) => m[1]);
-    expect(hashes).toHaveLength(2);
-    expect(hashes[0]).not.toBe(hashes[1]);
-  });
-});
-
-describe("isolamento de dados por usuário", () => {
-  it("cada conta lê só a própria chave namespaced", async () => {
-    const s = memoryStorage();
-    const ana = await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    s.setItem(dataKey(ana.id, "tarefas"), JSON.stringify([{ titulo: "segredo da Ana" }]));
-    const bia = await register(s, "Bia", "bia@exemplo.com", "senha-forte-456");
-    expect(dataKey(bia.id, "tarefas")).not.toBe(dataKey(ana.id, "tarefas"));
-    expect(s.getItem(dataKey(bia.id, "tarefas"))).toBeNull();
-    s.setItem(dataKey(bia.id, "tarefas"), JSON.stringify([{ titulo: "da Bia" }]));
-    expect(s.getItem(dataKey(ana.id, "tarefas"))).toContain("segredo da Ana");
-    expect(s.getItem(dataKey(bia.id, "tarefas"))).not.toContain("Ana");
-  });
-
-  it("dado legado (pré-login) migra só pra primeira conta e some da chave antiga", async () => {
-    const s = memoryStorage();
-    s.setItem("kanban-cortica-v1", JSON.stringify([{ titulo: "antigo" }]));
-    const ana = await register(s, "Ana", "ana@exemplo.com", "senha-forte-123");
-    expect(migrateLegacy(s, "kanban-cortica-v1", ana.id, "tarefas")).toBe(true);
-    expect(s.getItem("kanban-cortica-v1")).toBeNull();
-    expect(s.getItem(dataKey(ana.id, "tarefas"))).toContain("antigo");
-    const bia = await register(s, "Bia", "bia@exemplo.com", "senha-forte-456");
-    expect(migrateLegacy(s, "kanban-cortica-v1", bia.id, "tarefas")).toBe(false);
-    expect(s.getItem(dataKey(bia.id, "tarefas"))).toBeNull();
+  it("migração: chave legada pré-login também sobe", () => {
+    const store = armazenamentoFalso();
+    store.setItem("kanban-cortica-v1", JSON.stringify([{ titulo: "antigo" }]));
+    const antigos = readLegacyLocalData("ana@exemplo.com", "kanban-cortica-v1", store);
+    expect(antigos?.dados).toEqual([{ titulo: "antigo" }]);
+    antigos?.limpar();
+    expect(store.mapa.has("kanban-cortica-v1")).toBe(false);
   });
 });

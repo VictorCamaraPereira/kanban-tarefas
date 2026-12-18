@@ -129,7 +129,7 @@ export function validarNovaTarefa(
   if (!nova.titulo.trim()) erros.push("Título é obrigatório — post-it em branco não ajuda ninguém.");
   if (nova.titulo.trim().length > 90) erros.push("Título muito longo (máx. 90 caracteres).");
   if (!colunas.some((c) => c.id === nova.colunaId)) erros.push("Coluna inválida.");
-  if (nova.prazo !== null && !/^\d{4}-\d{2}-\d{2}$/.test(nova.prazo)) erros.push("Prazo inválido.");
+  if (nova.prazo !== null && !dataValida(nova.prazo)) erros.push("Prazo inválido.");
   return erros;
 }
 
@@ -218,7 +218,7 @@ export function diferencaDias(deISO: string, ateISO: string): number {
 export function tempoMedioConclusaoDias(tarefas: Tarefa[]): number | null {
   const concluidas = tarefas.filter((t) => t.concluidaEm !== null);
   if (!concluidas.length) return null;
-  const soma = concluidas.reduce((s, t) => s + diferencaDias(t.criadaEm, t.concluidaEm!), 0);
+  const soma = concluidas.reduce((s, t) => s + Math.max(0, diferencaDias(t.criadaEm, t.concluidaEm!)), 0);
   return Math.round((soma / concluidas.length) * 10) / 10;
 }
 
@@ -226,6 +226,32 @@ export function formatarDataBR(dataISO: string | null): string {
   if (!dataISO) return "sem prazo";
   const [, mes, dia] = dataISO.split("-");
   return `${dia}/${mes}`;
+}
+
+/** Data AAAA-MM-DD que existe no calendário (2026-02-31 não existe). */
+export function dataValida(dataISO: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dataISO)) return false;
+  const [ano, mes, dia] = dataISO.split("-").map(Number);
+  const d = new Date(Date.UTC(ano, mes - 1, dia));
+  return d.getUTCFullYear() === ano && d.getUTCMonth() === mes - 1 && d.getUTCDate() === dia;
+}
+
+/** Filtra post-it corrompido do storage (ex.: tags como string quebrava a busca). */
+export function sanitizarTarefas(valor: unknown): Tarefa[] | null {
+  if (!Array.isArray(valor)) return null;
+  const prioridades: Prioridade[] = ["baixa", "media", "alta"];
+  return valor.filter((t): t is Tarefa => {
+    if (typeof t !== "object" || t === null) return false;
+    const x = t as Partial<Tarefa>;
+    return typeof x.id === "string" && typeof x.titulo === "string"
+      && typeof x.descricao === "string" && typeof x.colunaId === "string"
+      && prioridades.includes(x.prioridade as Prioridade)
+      && (x.prazo === null || (typeof x.prazo === "string" && dataValida(x.prazo)))
+      && Array.isArray(x.tags) && x.tags.every((tag) => typeof tag === "string")
+      && typeof x.ordem === "number" && Number.isFinite(x.ordem)
+      && typeof x.criadaEm === "string" && dataValida(x.criadaEm)
+      && (x.concluidaEm === null || (typeof x.concluidaEm === "string" && dataValida(x.concluidaEm)));
+  });
 }
 
 export function somarDias(dataISO: string, dias: number): string {
